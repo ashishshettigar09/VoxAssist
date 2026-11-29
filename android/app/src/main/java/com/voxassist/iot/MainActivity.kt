@@ -21,6 +21,10 @@ import android.speech.RecognitionListener
 import android.speech.RecognizerIntent
 import android.speech.SpeechRecognizer
 import android.speech.tts.TextToSpeech
+import android.speech.tts.UtteranceProgressListener
+import java.io.File
+import java.nio.ByteBuffer
+import java.nio.ByteOrder
 import android.util.Log
 import android.webkit.JavascriptInterface
 import android.webkit.PermissionRequest
@@ -56,6 +60,7 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
     private var speechRecognizer: SpeechRecognizer? = null
     private var bluetoothAdapter: BluetoothAdapter? = null
     private var bluetoothGatt: BluetoothGatt? = null
+    private var bleWriteChar: BluetoothGattCharacteristic? = null
     private var webView: WebView? = null
     private var isScanning = false
 
@@ -471,6 +476,120 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
         tts?.speak(text, TextToSpeech.QUEUE_FLUSH, null, "vox_feedback")
     }
 
+    @SuppressLint("MissingPermission")
+    private fun sendVoiceToBoard(text: String) {
+        val engine = tts ?: return
+        val wavFile = File(cacheDir, "ble_voice.wav")
+        val utteranceId = "ble_voice_${System.currentTimeMillis()}"
+
+        engine.setOnUtteranceProgressListener(object : UtteranceProgressListener() {
+            override fun onStart(id: String?) {}
+            override fun onError(id: String?) {
+                Log.e(TAG, "TTS synthesizeToFile failed for $id")
+            }
+            override fun onDone(id: String?) {
+                if (id == utteranceId) {
+                    Thread {
+                        try {
+                            Thread.sleep(350) // Allow CCCD descriptor write to settle
+                            streamWavToBoard(wavFile)
+                        } catch (e: Exception) {
+                            Log.e(TAG, "Failed streaming voice to board: ${e.message}")
+                        }
+                    }.start()
+                }
+            }
+        })
+
+        engine.synthesizeToFile(text, Bundle(), wavFile, utteranceId)
+    }
+
+    @SuppressLint("MissingPermission")
+    private fun writeBleBytes(gatt: BluetoothGatt, ch: BluetoothGattCharacteristic, payload: ByteArray) {
+        val writeType = if ((ch.properties and BluetoothGattCharacteristic.PROPERTY_WRITE_NO_RESPONSE) != 0) {
+            BluetoothGattCharacteristic.WRITE_TYPE_NO_RESPONSE
+        } else {
+            BluetoothGattCharacteristic.WRITE_TYPE_DEFAULT
+        }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            gatt.writeCharacteristic(ch, payload, writeType)
+        } else {
+            @Suppress("DEPRECATION")
+            ch.writeType = writeType
+            @Suppress("DEPRECATION")
+            ch.value = payload
+            @Suppress("DEPRECATION")
+            gatt.writeCharacteristic(ch)
+        }
+    }
+
+    private fun streamWavToBoard(wavFile: File) {
+        val gatt = bluetoothGatt ?: return
+        val ch = bleWriteChar ?: return
+        if (!wavFile.exists()) return
+
+        val raw = wavFile.readBytes()
+        if (raw.size < 44) return
+
+        var pos = 12
+        var sampleRate = 16000
+        var channels = 1
+        var bitsPerSample = 16
+        var dataOffset = -1
+        var dataSize = 0
+
+        while (pos + 8 <= raw.size) {
+            val chunkId = String(raw, pos, 4, Charsets.US_ASCII)
+            val chunkSize = ByteBuffer.wrap(raw, pos + 4, 4).order(ByteOrder.LITTLE_ENDIAN).int
+            pos += 8
+            if (chunkId == "fmt " && chunkSize >= 16 && pos + 16 <= raw.size) {
+                channels = ByteBuffer.wrap(raw, pos + 2, 2).order(ByteOrder.LITTLE_ENDIAN).short.toInt() and 0xFFFF
+                sampleRate = ByteBuffer.wrap(raw, pos + 4, 4).order(ByteOrder.LITTLE_ENDIAN).int
+                bitsPerSample = ByteBuffer.wrap(raw, pos + 14, 2).order(ByteOrder.LITTLE_ENDIAN).short.toInt() and 0xFFFF
+            } else if (chunkId == "data") {
+                dataOffset = pos
+                dataSize = minOf(chunkSize, raw.size - pos)
+                break
+            }
+            pos += chunkSize + (chunkSize and 1)
+        }
+
+        if (dataOffset < 0 || dataSize <= 0 || bitsPerSample != 16 || channels < 1) return
+
+        val totalFrames = dataSize / (2 * channels)
+        val outLen = minOf(16000, ((totalFrames.toLong() * 8000L) / sampleRate).toInt())
+        if (outLen <= 0) return
+
+        val pcm8k = ByteArray(outLen)
+        val bb = ByteBuffer.wrap(raw, dataOffset, dataSize).order(ByteOrder.LITTLE_ENDIAN)
+        for (i in 0 until outLen) {
+            val srcFrame = ((i.toLong() * sampleRate) / 8000L).toInt().coerceIn(0, totalFrames - 1)
+            val sample16 = bb.getShort(dataOffset + srcFrame * 2 * channels).toInt()
+            // Convert signed 16-bit (-32768..32767) to unsigned 8-bit (0..255)
+            pcm8k[i] = (((sample16 shr 8) + 128) and 0xFF).toByte()
+        }
+
+        Log.i(TAG, "Streaming ${pcm8k.size} bytes of 8kHz voice audio over BLE...")
+        writeBleBytes(gatt, ch, byteArrayOf(0x32))
+        Thread.sleep(20)
+
+        val maxChunk = 180
+        var offset = 0
+        while (offset < pcm8k.size) {
+            val count = minOf(maxChunk, pcm8k.size - offset)
+            val packet = ByteArray(1 + count)
+            packet[0] = 0x30
+            System.arraycopy(pcm8k, offset, packet, 1, count)
+            writeBleBytes(gatt, ch, packet)
+            offset += count
+            Thread.sleep(15)
+        }
+
+        Thread.sleep(20)
+        writeBleBytes(gatt, ch, byteArrayOf(0x31))
+        Log.i(TAG, "Finished streaming voice audio to board earphones.")
+    }
+
     private fun checkAndRequestPermissions() {
         val permissions = mutableListOf(
             Manifest.permission.RECORD_AUDIO,
@@ -771,8 +890,17 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
                         }
                     }
 
+                    // Resolve writable characteristic for Phone -> MCU Earphone audio
+                    bleWriteChar = gatt.getService(SERVICE_UUID)?.getCharacteristic(CHAR_AUDIO_RX_UUID)
+                        ?: gatt.getService(NXP_WU_SERVICE_UUID)?.getCharacteristic(NXP_WU_CHAR_UUID)
+                        ?: gatt.services.flatMap { it.characteristics }.firstOrNull { ch ->
+                            (ch.properties and (BluetoothGattCharacteristic.PROPERTY_WRITE or
+                                BluetoothGattCharacteristic.PROPERTY_WRITE_NO_RESPONSE)) != 0
+                        }
+
                     notifyBleStatus("Connected ($name)", true, name, -42)
                     runOnUiThread { speak("Connected to $name.") }
+                    sendVoiceToBoard("Device is connected")
                 }
             }
 
