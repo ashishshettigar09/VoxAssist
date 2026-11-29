@@ -422,6 +422,13 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
         }
 
         @JavascriptInterface
+        fun sendVoiceToBoard(text: String) {
+            runOnUiThread {
+                this@MainActivity.sendVoiceToBoard(text)
+            }
+        }
+
+        @JavascriptInterface
         fun readLastWhatsAppReply() {
             runOnUiThread {
                 this@MainActivity.handleVoiceQueryReadout()

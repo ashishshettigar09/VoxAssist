@@ -535,8 +535,13 @@ document.addEventListener('DOMContentLoaded', () => {
   if (pingSpeakerBtn) {
     pingSpeakerBtn.addEventListener('click', () => {
       playNotificationChime();
-      speakAloud('Speaker test successful. NXP board audio is ready.');
-      logBlePacket('[SPEAKER TEST] Ping sent to board speaker on PTB1 (Opcode 0x10)', 'tx');
+      if (window.AndroidBridge && typeof window.AndroidBridge.sendVoiceToBoard === 'function') {
+        window.AndroidBridge.sendVoiceToBoard('Speaker test successful');
+        logBlePacket('[SPEAKER TEST] Streaming voice to board earphones (Opcodes 0x32/0x30/0x31)', 'tx');
+      } else {
+        speakAloud('Speaker test successful. NXP board audio is ready.');
+        logBlePacket('[SPEAKER TEST] Ping sent to board speaker on PTB1 (Opcode 0x10)', 'tx');
+      }
     });
   }
 
