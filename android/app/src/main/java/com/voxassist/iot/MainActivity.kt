@@ -61,6 +61,7 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
     private var bluetoothAdapter: BluetoothAdapter? = null
     private var bluetoothGatt: BluetoothGatt? = null
     private var bleWriteChar: BluetoothGattCharacteristic? = null
+    @Volatile private var latestVoiceUtteranceId: String? = null
     private var webView: WebView? = null
     private var isScanning = false
 
@@ -481,13 +482,17 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
 
     private fun speak(text: String) {
         tts?.speak(text, TextToSpeech.QUEUE_FLUSH, null, "vox_feedback")
+        if (bluetoothGatt != null && bleWriteChar != null) {
+            sendTextAndVoiceToBoard(text, text)
+        }
     }
 
     @SuppressLint("MissingPermission")
     private fun sendVoiceToBoard(text: String) {
         val engine = tts ?: return
         val wavFile = File(cacheDir, "ble_voice.wav")
-        val utteranceId = "ble_voice_${System.currentTimeMillis()}"
+        val utteranceId = "ble_voice_${System.currentTimeMillis()}_${text.hashCode()}"
+        latestVoiceUtteranceId = utteranceId
 
         engine.setOnUtteranceProgressListener(object : UtteranceProgressListener() {
             override fun onStart(id: String?) {}
@@ -495,11 +500,13 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
                 Log.e(TAG, "TTS synthesizeToFile failed for $id")
             }
             override fun onDone(id: String?) {
-                if (id == utteranceId) {
+                if (id == latestVoiceUtteranceId) {
                     Thread {
                         try {
-                            Thread.sleep(350) // Allow CCCD descriptor write to settle
-                            streamWavToBoard(wavFile)
+                            Thread.sleep(300)
+                            if (id == latestVoiceUtteranceId) {
+                                streamWavToBoard(wavFile)
+                            }
                         } catch (e: Exception) {
                             Log.e(TAG, "Failed streaming voice to board: ${e.message}")
                         }
@@ -689,12 +696,9 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
     private fun handleIncomingWhatsAppNotification(sender: String, message: String) {
         Log.d(TAG, "WhatsApp notification received -> Sender: $sender, Msg: $message")
 
-        // 1. Spoken Announcement through Phone Speaker
+        // 1. Spoken Announcement (plays on phone AND streams text+voice to board serial & earphones)
         val spokenAlert = "New message from $sender. $message"
         speak(spokenAlert)
-
-        // 2. Display reply on board serial monitor (0x33) & stream TTS voice to earphones (0x32/0x30/0x31)
-        sendTextAndVoiceToBoard("From $sender: $message", spokenAlert)
 
         // 3. Notify WebView to display incoming reply card
         val safeSender = sender.replace("'", "\\'")
@@ -745,9 +749,6 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
     private fun handleVoiceQueryReadout() {
         val replyText = VoxNotificationListenerService.getLastReplyFormatted()
         speak(replyText)
-
-        // Display reply on board serial monitor and stream TTS voice to earphones
-        sendTextAndVoiceToBoard(replyText, replyText)
 
         runOnUiThread {
             webView?.evaluateJavascript(
@@ -914,7 +915,6 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
 
                     notifyBleStatus("Connected ($name)", true, name, -42)
                     runOnUiThread { speak("Connected to $name.") }
-                    sendVoiceToBoard("Device is connected")
                 }
             }
 
