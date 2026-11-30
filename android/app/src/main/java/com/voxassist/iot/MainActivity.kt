@@ -564,7 +564,7 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
         if (dataOffset < 0 || dataSize <= 0 || bitsPerSample != 16 || channels < 1) return
 
         val totalFrames = dataSize / (2 * channels)
-        val outLen = minOf(16000, ((totalFrames.toLong() * 8000L) / sampleRate).toInt())
+        val outLen = minOf(24000, ((totalFrames.toLong() * 8000L) / sampleRate).toInt())
         if (outLen <= 0) return
 
         val pcm8k = ByteArray(outLen)
@@ -690,11 +690,11 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
         Log.d(TAG, "WhatsApp notification received -> Sender: $sender, Msg: $message")
 
         // 1. Spoken Announcement through Phone Speaker
-        val spokenAlert = "New message from $sender."
+        val spokenAlert = "New message from $sender. $message"
         speak(spokenAlert)
 
-        // 2. Alert Microcontroller Speaker over BLE Characteristic (0xFFF2)
-        sendAlertToMcuSpeaker(OPCODE_NOTIF_ALERT, spokenAlert)
+        // 2. Display reply on board serial monitor (0x33) & stream TTS voice to earphones (0x32/0x30/0x31)
+        sendTextAndVoiceToBoard("From $sender: $message", spokenAlert)
 
         // 3. Notify WebView to display incoming reply card
         val safeSender = sender.replace("'", "\\'")
@@ -709,26 +709,33 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
     }
 
     /**
-     * Sends notification alert / reply text to FRDM-MCXW71 speaker characteristic (0xFFF2)
+     * Sends text to board serial monitor (Opcode 0x33) and streams TTS voice to earphones
+     */
+    private fun sendTextAndVoiceToBoard(displayText: String, spokenText: String) {
+        sendAlertToMcuSpeaker(0x33.toByte(), displayText)
+        sendVoiceToBoard(spokenText)
+    }
+
+    /**
+     * Sends notification alert / reply text to FRDM-MCXW71 over BLE
      */
     @SuppressLint("MissingPermission")
     private fun sendAlertToMcuSpeaker(opcode: Byte, text: String) {
         val gatt = bluetoothGatt ?: return
-        val service = gatt.getService(SERVICE_UUID) ?: return
-        val charRx = service.getCharacteristic(CHAR_AUDIO_RX_UUID) ?: return
+        val ch = bleWriteChar
+            ?: gatt.getService(SERVICE_UUID)?.getCharacteristic(CHAR_AUDIO_RX_UUID)
+            ?: return
 
         try {
             val textBytes = text.toByteArray(StandardCharsets.UTF_8)
-            val packet = ByteArray(minOf(textBytes.size + 1, 240))
+            val packet = ByteArray(minOf(textBytes.size + 1, 195))
             packet[0] = opcode
             System.arraycopy(textBytes, 0, packet, 1, packet.size - 1)
 
-            charRx.value = packet
-            charRx.writeType = BluetoothGattCharacteristic.WRITE_TYPE_NO_RESPONSE
-            gatt.writeCharacteristic(charRx)
-            Log.d(TAG, "Sent opcode 0x${String.format("%02X", opcode)} to FRDM-MCXW71 speaker")
+            writeBleBytes(gatt, ch, packet)
+            Log.d(TAG, "Sent opcode 0x${String.format("%02X", opcode)} to FRDM-MCXW71")
         } catch (e: Exception) {
-            Log.w(TAG, "Failed to write to MCU speaker characteristic", e)
+            Log.w(TAG, "Failed to write to MCU characteristic", e)
         }
     }
 
@@ -739,8 +746,8 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
         val replyText = VoxNotificationListenerService.getLastReplyFormatted()
         speak(replyText)
 
-        // Also stream to FRDM-MCXW71 board speaker
-        sendAlertToMcuSpeaker(OPCODE_READOUT_REPLY, replyText)
+        // Display reply on board serial monitor and stream TTS voice to earphones
+        sendTextAndVoiceToBoard(replyText, replyText)
 
         runOnUiThread {
             webView?.evaluateJavascript(

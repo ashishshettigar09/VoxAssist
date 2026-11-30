@@ -764,7 +764,11 @@ document.addEventListener('DOMContentLoaded', () => {
         'Can we meet in 15 minutes at the lobby?'
       ];
       const randomText = sampleReplies[Math.floor(Math.random() * sampleReplies.length)];
-      handleIncomingReply('Mom', randomText);
+      if (window.AndroidBridge && typeof window.AndroidBridge.simulateIncomingWhatsApp === 'function') {
+        window.AndroidBridge.simulateIncomingWhatsApp('Mom', randomText);
+      } else {
+        handleIncomingReply('Mom', randomText);
+      }
     });
   }
 
