@@ -15,6 +15,7 @@ import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.os.ParcelUuid
+import android.os.PowerManager
 import android.provider.ContactsContract
 import android.provider.Settings
 import android.speech.RecognitionListener
@@ -110,9 +111,28 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
 
         initWebView()
         checkAndRequestPermissions()
+        VoxForegroundService.start(applicationContext)
+        requestBatteryOptimizationExemption()
         initSpeechRecognizer()
         initBluetooth()
         initNotificationListenerHook()
+    }
+
+    @SuppressLint("BatteryLife")
+    private fun requestBatteryOptimizationExemption() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+            val pm = getSystemService(Context.POWER_SERVICE) as PowerManager
+            if (!pm.isIgnoringBatteryOptimizations(packageName)) {
+                try {
+                    val intent = Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS).apply {
+                        data = Uri.parse("package:$packageName")
+                    }
+                    startActivity(intent)
+                } catch (e: Exception) {
+                    Log.w(TAG, "Could not request battery optimization exemption: ${e.message}")
+                }
+            }
+        }
     }
 
     private fun initNotificationListenerHook() {
@@ -571,7 +591,7 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
         if (dataOffset < 0 || dataSize <= 0 || bitsPerSample != 16 || channels < 1) return
 
         val totalFrames = dataSize / (2 * channels)
-        val outLen = minOf(24000, ((totalFrames.toLong() * 8000L) / sampleRate).toInt())
+        val outLen = minOf(32000, ((totalFrames.toLong() * 8000L) / sampleRate).toInt())
         if (outLen <= 0) return
 
         val pcm8k = ByteArray(outLen)
@@ -697,7 +717,8 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
         Log.d(TAG, "WhatsApp notification received -> Sender: $sender, Msg: $message")
 
         // 1. Spoken Announcement (plays on phone AND streams text+voice to board serial & earphones)
-        val spokenAlert = "New message from $sender. $message"
+        tts?.setSpeechRate(1.15f)
+        val spokenAlert = "You have received a message from $sender. Would you like to reply to it now or later?"
         speak(spokenAlert)
 
         // 3. Notify WebView to display incoming reply card
@@ -850,12 +871,13 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
         bluetoothGatt?.disconnect()
         bluetoothGatt?.close()
 
-        bluetoothGatt = device.connectGatt(this, false, object : BluetoothGattCallback() {
+        bluetoothGatt = device.connectGatt(applicationContext, false, object : BluetoothGattCallback() {
             override fun onConnectionStateChange(gatt: BluetoothGatt?, status: Int, newState: Int) {
                 if (newState == BluetoothProfile.STATE_CONNECTED) {
                     // Request high MTU for audio streaming throughput
                     gatt?.requestMtu(512)
                 } else if (newState == BluetoothProfile.STATE_DISCONNECTED) {
+                    VoxForegroundService.updateStatus(applicationContext, "Disconnected — tap to reconnect")
                     notifyBleStatus("Disconnected. Tap to scan...", false, "", 0)
                     runOnUiThread { speak("Microcontroller disconnected.") }
                     bluetoothGatt?.close()
@@ -913,6 +935,7 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
                                 BluetoothGattCharacteristic.PROPERTY_WRITE_NO_RESPONSE)) != 0
                         }
 
+                    VoxForegroundService.updateStatus(applicationContext, "Connected to $name (background active)")
                     notifyBleStatus("Connected ($name)", true, name, -42)
                     runOnUiThread { speak("Connected to $name.") }
                 }
@@ -931,6 +954,7 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
         bluetoothGatt?.disconnect()
         bluetoothGatt?.close()
         bluetoothGatt = null
+        VoxForegroundService.updateStatus(applicationContext, "Disconnected — tap to scan")
         notifyBleStatus("Disconnected", false, "", 0)
     }
 
@@ -1351,8 +1375,11 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
 
     override fun onDestroy() {
         super.onDestroy()
-        tts?.shutdown()
-        speechRecognizer?.destroy()
-        disconnectGatt()
+        if (!isChangingConfigurations) {
+            tts?.shutdown()
+            speechRecognizer?.destroy()
+            disconnectGatt()
+            VoxForegroundService.stop(applicationContext)
+        }
     }
 }

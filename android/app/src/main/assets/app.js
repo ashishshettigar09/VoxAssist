@@ -788,7 +788,7 @@ document.addEventListener('DOMContentLoaded', () => {
 
     playNotificationChime();
     setTimeout(() => {
-      speakAloud(`New message from ${sender}.`);
+      speakAloud(`You have received a message from ${sender}. Would you like to reply to it now or later?`);
     }, 300);
 
     if (replyNotifDot) replyNotifDot.hidden = false;

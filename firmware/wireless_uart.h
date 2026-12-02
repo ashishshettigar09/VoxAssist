@@ -89,6 +89,11 @@ void BleApp_ClearTxQueue(void);
 void BleApp_NotifyPacket(const uint8_t *pData, uint16_t length);
 bool_t BleApp_IsConnected(void);
 void Speaker_PlayChime(uint8_t chime_type);
+void Speaker_AudioRxStart(void);
+void Speaker_AudioRxChunk(const uint8_t *data, uint16_t len);
+void Speaker_AudioRxEnd(void);
+void Speaker_PrintBleText(const uint8_t *data, uint16_t len);
+void BleApp_SerialPrint(const char *pMsg);
 
 #ifdef __cplusplus
 extern "C" {

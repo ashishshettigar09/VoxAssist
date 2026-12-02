@@ -439,6 +439,14 @@ static SERIAL_MANAGER_WRITE_HANDLE_DEFINE(s_writeHandle);
 /*wireless uart read handle*/
 static SERIAL_MANAGER_READ_HANDLE_DEFINE(s_readHandle);
 
+void BleApp_SerialPrint(const char *pMsg)
+{
+    if (pMsg != NULL)
+    {
+        Serial_Print(pMsg, gAllowToBlock_d);
+    }
+}
+
 static uint16_t mAppUartBufferSize = mAppUartBufferSize_c;
 static volatile bool_t mAppUartNewLine = FALSE;
 static volatile bool_t mAppDapaPending = FALSE;
@@ -1554,6 +1562,37 @@ static void BleApp_ReceivedUartStream
     uint16_t streamLength
 )
 {
+    if (streamLength > 0U && pStream != NULL)
+    {
+        uint8_t opcode = pStream[0];
+        if (opcode == 0x32U)
+        {
+            Speaker_AudioRxStart();
+            return;
+        }
+        else if (opcode == 0x30U)
+        {
+            if (streamLength > 1U)
+            {
+                Speaker_AudioRxChunk(&pStream[1], (uint16_t)(streamLength - 1U));
+            }
+            return;
+        }
+        else if (opcode == 0x31U)
+        {
+            Speaker_AudioRxEnd();
+            return;
+        }
+        else if (opcode == 0x33U)
+        {
+            if (streamLength > 1U)
+            {
+                Speaker_PrintBleText(&pStream[1], (uint16_t)(streamLength - 1U));
+            }
+            return;
+        }
+    }
+
     static deviceId_t previousDeviceId = gInvalidDeviceId_c;
 
     char additionalInfoBuff[10] = { '\r', '\n', '[', '0', '0', '-', 'C', ']', ':', ' '};

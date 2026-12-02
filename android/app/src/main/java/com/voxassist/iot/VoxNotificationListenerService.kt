@@ -64,6 +64,7 @@ class VoxNotificationListenerService : NotificationListenerService() {
         if (pkgName != "com.whatsapp" && pkgName != "com.whatsapp.w4b") return
 
         val notification = sbn.notification ?: return
+        if ((notification.flags and Notification.FLAG_GROUP_SUMMARY) != 0) return
         val extras: Bundle = notification.extras ?: return
 
         // Extract Title (Sender Name) and Message Text

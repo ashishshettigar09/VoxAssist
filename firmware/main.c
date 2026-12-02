@@ -31,6 +31,7 @@
 #include "fsl_gpio.h"
 #include "fsl_port.h"
 #include "fsl_lpadc.h"
+#include "fsl_tpm.h"
 #include "fsl_clock.h"
 #include "board.h"
 #include "pin_mux.h"
@@ -39,6 +40,8 @@
 #include "FunctionLib.h"
 #include "parity_kws_model.h"
 #include "test_audio_vector.h"
+#include "disconnected_voice.h"
+#include <stdio.h>
 
 #if defined(gAppLowpowerEnabled_d) && (gAppLowpowerEnabled_d > 0)
 #include "PWR_Interface.h"
@@ -154,6 +157,137 @@ void Speaker_Tone(uint32_t frequency_hz, uint32_t duration_ms)
     GPIO_PortClear(SPK_AMP_MUTE_GPIO, 1U << SPK_AMP_MUTE_PIN);
 }
 
+#define RX_AUDIO_BUF_SIZE 32000U
+static union {
+    uint8_t rx_pcm8k[RX_AUDIO_BUF_SIZE];
+    int16_t kws_pcm16k[KWS_INPUT_SAMPLES];
+} s_audio_union;
+#define s_rx_audio_buf (s_audio_union.rx_pcm8k)
+static volatile uint32_t s_rx_audio_len = 0U;
+static volatile bool s_rx_audio_ready = false;
+
+static void Speaker_PlayPcm8k(const uint8_t *samples, uint32_t len)
+{
+    if (samples == NULL || len == 0U)
+    {
+        return;
+    }
+
+    /* 1. Find peak deviation around 128 so quiet TTS clips normalize to full volume */
+    int32_t max_dev = 1;
+    for (uint32_t i = 0U; i < len; i++)
+    {
+        int32_t d = (int32_t)samples[i] - 128;
+        if (d < 0) d = -d;
+        if (d > max_dev) max_dev = d;
+    }
+    int32_t gain_q8 = (max_dev >= 4) ? ((120 * 256) / max_dev) : 256;
+    if (gain_q8 > (12 * 256)) gain_q8 = 12 * 256;
+
+    /* 2. Configure PTB1 as TPM1_CH1 (ALT5) Hardware PWM using FRO6M (46.875 kHz carrier) */
+    CLOCK_SetIpSrc(kCLOCK_Tpm1, kCLOCK_IpSrcFro6M);
+    CLOCK_SetIpSrcDiv(kCLOCK_Tpm1, kSCG_SysClkDivBy1);
+
+    tpm_config_t tpmConfig;
+    TPM_GetDefaultConfig(&tpmConfig);
+    tpmConfig.prescale = kTPM_Prescale_Divide_1;
+    TPM_Init(TPM1, &tpmConfig);
+
+    uint32_t tpmClk = CLOCK_GetIpFreq(kCLOCK_Tpm1);
+    if (tpmClk == 0U)
+    {
+        tpmClk = 6000000U;
+    }
+
+    tpm_chnl_pwm_signal_param_t pwmParam = {0};
+    pwmParam.chnlNumber       = kTPM_Chnl_1;
+    pwmParam.level            = kTPM_HighTrue;
+    pwmParam.dutyCyclePercent = 50U;
+
+    status_t pwmStatus = TPM_SetupPwm(TPM1, &pwmParam, 1U, kTPM_EdgeAlignedPwm, 46875U, tpmClk);
+    uint32_t modVal = TPM1->MOD;
+
+    char dbg[96];
+    snprintf(dbg, sizeof(dbg), "[SPK] Playing BLE voice (%lu B, peak=%ld, tpm=%lu Hz, st=%ld, mod=%lu)\r\n",
+             (unsigned long)len, (long)max_dev, (unsigned long)tpmClk, (long)pwmStatus, (unsigned long)modVal);
+    BleApp_SerialPrint(dbg);
+
+    PORT_SetPinMux(SPK_AUDIO_PORT, SPK_AUDIO_PIN, kPORT_MuxAlt5);
+    TPM_StartTimer(TPM1, kTPM_SystemClock);
+
+    uint32_t coreClk = CLOCK_GetFreq(kCLOCK_CoreSysClk);
+
+    /* Unmute amplifier */
+    GPIO_PortSet(SPK_AMP_MUTE_GPIO, 1U << SPK_AMP_MUTE_PIN);
+
+    for (uint32_t i = 0U; i < len; i++)
+    {
+        int32_t centered = ((int32_t)samples[i] - 128) * gain_q8;
+        int32_t s = 128 + (centered >> 8);
+        if (s < 0) s = 0;
+        if (s > 255) s = 255;
+
+        TPM1->CONTROLS[1].CnV = ((uint32_t)s * modVal) >> 8;
+        SDK_DelayAtLeastUs(125U, coreClk);
+        if ((i & 0xFFU) == 0U)
+        {
+            BluetoothLEHost_HandleMessages();
+        }
+    }
+
+    /* Stop PWM and restore PTB1 to GPIO for Speaker_Tone chimes */
+    TPM_StopTimer(TPM1);
+    TPM_Deinit(TPM1);
+    PORT_SetPinMux(SPK_AUDIO_PORT, SPK_AUDIO_PIN, kPORT_MuxAsGpio);
+    GPIO_PortClear(SPK_AUDIO_GPIO, 1U << SPK_AUDIO_PIN);
+    GPIO_PortClear(SPK_AMP_MUTE_GPIO, 1U << SPK_AMP_MUTE_PIN);
+}
+
+void Speaker_AudioRxStart(void)
+{
+    s_rx_audio_ready = false;
+    s_rx_audio_len = 0U;
+}
+
+void Speaker_AudioRxChunk(const uint8_t *data, uint16_t len)
+{
+    if (data == NULL || len == 0U || s_rx_audio_ready)
+    {
+        return;
+    }
+
+    uint32_t space = RX_AUDIO_BUF_SIZE - s_rx_audio_len;
+    uint32_t to_copy = ((uint32_t)len < space) ? (uint32_t)len : space;
+    if (to_copy > 0U)
+    {
+        FLib_MemCpy(&s_rx_audio_buf[s_rx_audio_len], data, to_copy);
+        s_rx_audio_len += to_copy;
+    }
+}
+
+void Speaker_AudioRxEnd(void)
+{
+    if (s_rx_audio_len > 0U)
+    {
+        s_rx_audio_ready = true;
+    }
+}
+
+void Speaker_PrintBleText(const uint8_t *data, uint16_t len)
+{
+    if (data == NULL || len == 0U)
+    {
+        return;
+    }
+    char buf[200];
+    uint16_t copy_len = (len < (uint16_t)(sizeof(buf) - 1U)) ? len : (uint16_t)(sizeof(buf) - 1U);
+    FLib_MemCpy(buf, data, copy_len);
+    buf[copy_len] = '\0';
+    BleApp_SerialPrint("\r\n[WHATSAPP] ");
+    BleApp_SerialPrint(buf);
+    BleApp_SerialPrint("\r\n");
+}
+
 void Speaker_PlayChime(uint8_t chime_type)
 {
     uint32_t coreClk = CLOCK_GetFreq(kCLOCK_CoreSysClk);
@@ -252,45 +386,74 @@ static int16_t Aux_SampleAudio(void)
 /*******************************************************************************
  * VoxAssist Audio Sampling, Jack Detection & PTT Handling
  ******************************************************************************/
+static const char *KWS_ClassToWord(int kws_class)
+{
+    switch (kws_class)
+    {
+        case KWS_CLASS_PARITY:       return "parity";
+        case KWS_CLASS_HELLO_PARITY: return "hello parity";
+        case KWS_CLASS_HEY_PARITY:   return "hey parity";
+        default:                     return NULL;
+    }
+}
+
 static void VoxAssist_Init(void)
 {
     Speaker_Init();
     Aux_Connector_Init();
 
-    /* Play startup chime */
+    /* Play startup chime; live KWS waits for BLE connection in VoxAssist_Process() */
     Speaker_PlayChime(3);
-
-    /* Run on-device Keyword Spotting inference verification using test vector */
-    float kws_conf = 0.0f;
-    int kws_class = KWS_ClassifyAudio(g_test_audio_sample, &kws_conf);
-    if (kws_class == KWS_CLASS_PARITY || kws_class == KWS_CLASS_HELLO_PARITY || kws_class == KWS_CLASS_HEY_PARITY)
-    {
-        /* Neural network successfully recognized the keyword "parity" on Cortex-M33! */
-        Speaker_PlayChime(2);
-    }
 }
 
 static bool VoxAssist_IsBusy(void)
 {
-    return s_voice_active || !BleApp_IsTxQueueEmpty();
+    return s_voice_active || s_rx_audio_ready || !BleApp_IsTxQueueEmpty();
 }
 
 static void VoxAssist_Process(void)
 {
+    /* 0. Play incoming BLE voice audio if a full utterance has arrived */
+    if (s_rx_audio_ready)
+    {
+        uint32_t len = s_rx_audio_len;
+        s_rx_audio_ready = false;
+        Speaker_PlayPcm8k(s_rx_audio_buf, len);
+        s_rx_audio_len = 0U;
+    }
+
     /* 1. Check 3.5mm AUX Jack Insertion State (Active Low when inserted) */
     uint32_t jackPin = GPIO_PinRead(AUX_JACK_DETECT_GPIO, AUX_JACK_DETECT_PIN);
     bool jackInserted = (jackPin == 0U);
     if (jackInserted != s_aux_jack_inserted)
     {
         s_aux_jack_inserted = jackInserted;
+        BleApp_SerialPrint(jackInserted ? "[AUX] Earphone/Jack inserted\r\n" : "[AUX] Earphone/Jack removed\r\n");
         Speaker_PlayChime(jackInserted ? 2U : 1U);
+    }
+
+    /* Require active BLE connection before running KWS or voice capture */
+    static bool s_was_ble_connected = false;
+    bool isConnected = BleApp_IsConnected();
+    if (s_was_ble_connected && !isConnected)
+    {
+        BleApp_SerialPrint("[SPK] Device disconnected\r\n");
+        Speaker_PlayPcm8k(g_disconnected_pcm8k, (uint32_t)sizeof(g_disconnected_pcm8k));
+    }
+    s_was_ble_connected = isConnected;
+
+    if (!isConnected)
+    {
+        s_voice_active = false;
+        s_vad_trigger_counter = 0U;
+        return;
     }
 
     /* 2. Optional physical button fallback (Active Low on PTB0) */
     uint32_t pttPin = GPIO_PinRead(AUX_PTT_BUTTON_GPIO, AUX_PTT_BUTTON_PIN);
     bool buttonTrigger = (pttPin == 0U);
 
-    /* 3. Hands-Free Voice Activity Detection (VAD) Trigger */
+    /* 3. Hands-Free Voice Activity Detection (VAD) + Live KWS Trigger */
     if (!s_voice_active)
     {
         /* Sample microphone to evaluate ambient acoustic energy */
@@ -309,17 +472,40 @@ static void VoxAssist_Process(void)
             }
         }
 
-        /* Voice confirmed or manual button press: Wake up and start streaming */
+        /* Speech activity or manual button press: Capture 1s window & run KWS */
         if (s_vad_trigger_counter >= VAD_TRIGGER_CONSECUTIVE_CNT || buttonTrigger)
         {
-            s_voice_active = true;
             s_vad_trigger_counter = 0U;
-            s_silence_chunks = 0U;
-            s_total_speech_chunks = 0U;
+            uint32_t coreClk = CLOCK_GetFreq(kCLOCK_CoreSysClk);
 
-            Speaker_PlayChime(2U); /* Audible chime: Listening started */
-            uint8_t op = OPCODE_START;
-            BleApp_NotifyPacket(&op, 1U);
+            for (uint32_t i = 0U; i < KWS_INPUT_SAMPLES; i++)
+            {
+                s_audio_union.kws_pcm16k[i] = Aux_SampleAudio();
+                SDK_DelayAtLeastUs(55U, coreClk);
+                if ((i & 0xFFU) == 0U)
+                {
+                    BluetoothLEHost_HandleMessages();
+                }
+            }
+
+            float kws_conf = 0.0f;
+            int kws_class = KWS_ClassifyAudio(s_audio_union.kws_pcm16k, &kws_conf);
+            const char *detected_word = KWS_ClassToWord(kws_class);
+
+            if (detected_word != NULL && kws_conf >= 0.50f)
+            {
+                BleApp_SerialPrint("\r\n[KWS] Detected keyword: \"");
+                BleApp_SerialPrint(detected_word);
+                BleApp_SerialPrint("\"\r\n");
+
+                s_voice_active = true;
+                s_silence_chunks = 0U;
+                s_total_speech_chunks = 0U;
+
+                Speaker_PlayChime(2U); /* Audible chime: Listening started */
+                uint8_t op = OPCODE_START;
+                BleApp_NotifyPacket(&op, 1U);
+            }
         }
     }
     else
